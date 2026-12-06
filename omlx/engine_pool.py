@@ -189,9 +189,9 @@ def build_claude_tier_aliases(claude_code_settings) -> dict[str, str]:
 _FP16_BYTES = 2
 _MAX_AFFINE_BYTES_PER_WEIGHT = 1.0625  # q8 plus fp16 scale/bias per group
 _CPU_SHARE_MATERIALIZATION_HEADROOM = 1.5
-# Prompt room the expert-offload residency hint keeps below the prompt line.
-# Measured on 30B-class MoE: about a 16K-token prompt.
-_MOE_OFFLOAD_PROMPT_RESERVE = 4 * 1024**3
+# Prompt room the expert-offload residency hint keeps below the prompt line,
+# which already reserves the tier headroom band; sized for a short prompt.
+_MOE_OFFLOAD_PROMPT_RESERVE = 1024**3
 _MOE_OFFLOAD_PERCENTS = range(5, 96)
 # Cluster ranks load the text model through mlx-lm, so a VLM-classified
 # checkpoint is served text-only while its deployment is active.

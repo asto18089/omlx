@@ -9,6 +9,7 @@ from omlx.engine_pool import EngineEntry, EnginePool
 from omlx.patches.mlx_vlm_qwen4_exp_compat.residency import (
     qwen4_exp_residency_estimate,
 )
+from omlx.patches.moe_expert_offload import estimate_offload_admission_bytes
 
 
 def _write_safetensors(path, tensors: dict[str, int]) -> None:
@@ -22,6 +23,25 @@ def _write_safetensors(path, tensors: dict[str, int]) -> None:
         }
         offset += size
     encoded = json.dumps(header).encode()
+    path.write_bytes(struct.pack("<Q", len(encoded)) + encoded + bytes(offset))
+
+
+def _write_padded_safetensors(path, tensors: dict[str, tuple[list[int], int]]) -> None:
+    """Write a safetensors file whose header is padded to a fixed 2048 bytes.
+
+    The file size is then exactly 8 + 2048 + payload, so a test can state the
+    checkpoint size without reading it back.
+    """
+    header = {}
+    offset = 0
+    for key, (shape, size) in tensors.items():
+        header[key] = {
+            "dtype": "U8",
+            "shape": list(shape),
+            "data_offsets": [offset, offset + size],
+        }
+        offset += size
+    encoded = json.dumps(header).encode().ljust(2048, b" ")
     path.write_bytes(struct.pack("<Q", len(encoded)) + encoded + bytes(offset))
 
 
@@ -135,6 +155,41 @@ def test_polled_forced_status_logs_once(tmp_path, caplog):
 
     assert all(forced is True for _, forced, _ in results)
     assert _forced_warnings(caplog) == 1
+
+
+def test_fit_hint_inputs_match_hand_computed_sizes(tmp_path):
+    """The two estimates the fit hint prices, pinned to their arithmetic and
+    not to a memory budget: mmap keeps the 5% allowance on the checkpoint less
+    the PLE table, and admission discounts only the experts left on disk."""
+    model = tmp_path / "qwen4"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps({"model_type": "qwen4_exp"}))
+    ple_key = "model.language_model.ngram_embedding.shard_0.weight"
+    tensors = {ple_key: ([1000], 1000)}
+    for proj in ("gate_proj", "up_proj", "down_proj"):
+        prefix = f"model.language_model.layers.0.mlp.switch_glu.{proj}"
+        tensors[f"{prefix}.weight"] = ([32, 4, 8], 1024)
+        tensors[f"{prefix}.scales"] = ([32, 4, 1], 128)
+    _write_padded_safetensors(model / "model.safetensors", tensors)
+    (model / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(tensors, "model.safetensors")})
+    )
+
+    estimate = qwen4_exp_residency_estimate(model)
+
+    # 8 + 2048 header + 1000 PLE + 3 * (1024 + 128) expert bytes = 6512.
+    assert estimate.checkpoint_bytes == 6512
+    assert estimate.ple_bytes == 1000
+    assert estimate.resident_bytes == 6837
+    assert estimate.mmap_bytes == 5787
+    assert estimate.mmap_bytes == int(
+        1.05 * (estimate.checkpoint_bytes - estimate.ple_bytes)
+    )
+
+    # 3456 expert bytes over 32 experts, capacity min(32, max(8, round(32 * f))):
+    # 16 resident at 0.5 saves 1728, 8 resident at 0.25 saves 2592.
+    assert estimate_offload_admission_bytes(model, 1_000_000, 0.5) == 998_272
+    assert estimate_offload_admission_bytes(model, 1_000_000, 0.25) == 997_408
 
 
 def test_forced_status_logs_again_after_a_transition(tmp_path, caplog):

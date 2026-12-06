@@ -505,6 +505,51 @@ class TestEnginePoolErrors:
             assert fit == {**expected, "reserve_bytes": reserve}
         assert settings.moe_expert_offload_enabled is False
 
+    def test_moe_offload_fit_keeps_a_resident_load_at_the_real_reserve(self, tmp_path):
+        """A short-prompt workload is not priced out of a resident load.
+
+        The PLE-on-SSD size sits inside the prompt line, so no expert offload
+        is needed. A 16K-prompt allowance stacked on the headroom band pushed
+        the same load below the budget and cost roughly 43% of decode speed.
+        """
+        entry = EngineEntry(
+            model_id="qwen4",
+            model_path=str(tmp_path),
+            model_type="vlm",
+            engine_type="vlm",
+            config_model_type="qwen4_exp",
+            estimated_size=35_215_477_491,
+        )
+        estimate = Qwen4ExpResidencyEstimate(
+            supported=True,
+            checkpoint_bytes=35_215_477_491,
+            ple_bytes=12_800_286_722,
+            resident_bytes=36_976_251_365,
+            mmap_bytes=23_535_950_307,
+        )
+        pool = _make_pool()
+        pool._get_residency_ceiling = lambda: 26_940_000_000
+        pool._process_memory_enforcer = SimpleNamespace(
+            _prefill_headroom_safety=0.92, _hard_threshold=0.95
+        )
+        settings = ModelSettings(mtp_enabled=True, qwen4_ple_ssd_offload=True)
+
+        with patch(
+            "omlx.patches.mlx_vlm_qwen4_exp_compat.residency."
+            "qwen4_exp_residency_estimate",
+            return_value=estimate,
+        ):
+            fit = pool.moe_offload_fit(entry, settings, 26_940_000_000)
+
+        line = int(26_940_000_000 * 0.92)
+        assert line - 4 * 1024**3 < estimate.mmap_bytes <= line - 1024**3
+        assert fit == {
+            "status": "resident",
+            "max_percent": None,
+            "bytes": 0,
+            "reserve_bytes": engine_pool_module._MOE_OFFLOAD_PROMPT_RESERVE,
+        }
+
     def test_moe_offload_fit_prefers_resident_table(self, tmp_path):
         """A Qwen4 PLE table the load forces to mmap shrinks larger percents.
         The hint keeps the table where the settings put it when that fits,
